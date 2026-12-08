@@ -1,0 +1,19 @@
+name: talaria
+label: Talaria
+kind: platform
+version: 0.3.0
+description: >
+  Push notifications to the Talaria app (a native Hermes client), even when the app is
+  closed: cron jobs with `deliver: talaria` (and send_message), finished replies in Talaria's
+  chats, and approvals or questions waiting. The app registers itself; pushes are end-to-end
+  encrypted for each phone and pass through the Talaria relay to Firebase Cloud Messaging.
+author: Talaria
+optional_env:
+  - name: TALARIA_RELAY_URL
+    description: "Push relay to use instead of the public Talaria relay (one you deploy from relay/)"
+    prompt: "Relay URL (or empty)"
+    password: false
+  - name: TALARIA_PUSH_PLATFORMS
+    description: "Sessions whose finished replies push (comma-separated platforms; default: tui)"
+    prompt: "Reply push platforms (or empty)"
+    password: false
