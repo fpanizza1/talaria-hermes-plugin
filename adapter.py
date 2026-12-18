@@ -3,16 +3,21 @@ itself with this Hermes (``dashboard/plugin_api.py``); a push is encrypted for t
 through the Talaria relay to Firebase Cloud Messaging (``devices.py``). Nothing to configure here:
 
 - the ``talaria`` platform: cron results (``deliver: talaria``) and send_message, to every phone;
-- hooks: a finished reply in a Talaria chat (``post_llm_call`` on TALARIA_PUSH_PLATFORMS), and an
-  approval or question waiting for the user (``on_session_prompt``).
+- hooks: a finished reply in a Talaria chat (``post_llm_call``), and an approval or question
+  waiting for the user (``on_session_prompt``). A reply counts when its session's launch label
+  (``ctx.session_source()`` on Hermes 1.0) is in TALARIA_PUSH_PLATFORMS; on older Hermes, where
+  the label is unavailable, the hook's platform is matched instead.
 
 Optional env (``~/.hermes/.env``): TALARIA_RELAY_URL (a relay of your own), TALARIA_PUSH_PLATFORMS
-(whose turns notify, default ``tui``: the sessions Talaria creates).
+(whose launch labels notify, default ``tui``: the label Talaria creates its chats with; Hermes 1.0
+reports those turns to the hook as platform ``local``).
 """
 
 import asyncio
 import contextvars
 import logging
+import os
+import re
 import threading
 import uuid
 from typing import Any, Optional
@@ -37,6 +42,10 @@ from gateway.platforms.send_targets import parse_nonempty
 
 logger = logging.getLogger(__name__)
 
+# The context register() was handed, kept for post_llm_call: on Hermes 1.0 it can name the launch
+# label of the session the turn belongs to (``ctx.session_source()``). None until registration.
+_CTX: Any = None
+
 # Every registered phone: the only "chat" there is.
 HOME = "phones"
 DEFAULT_PUSH_PLATFORMS = "tui"
@@ -52,6 +61,15 @@ MAX_BODY = 3000
 MAX_MESSAGE_LENGTH = 4000
 CRON_HEADER = "Cronjob Response: "
 CRON_FOOTER = "\n\nTo stop or manage this job"
+FILE_SEND_HINT = (
+    "Talaria file sending: you are connected to the Talaria app, which supports inline file downloads. "
+    "When the user asks you to send or share a file (or when delivering a generated file), write "
+    "MEDIA:/absolute/path/to/file inline (or quote paths with spaces: "
+    'MEDIA:"/absolute/path/with spaces.pdf"). '
+    "Talaria replaces MEDIA:<path> with a clickable file icon and filename that downloads straight to "
+    "the client. Use normal plain text or backticks when only mentioning paths in prose."
+)
+_MEDIA_TAG_RE = re.compile(r'(?<![A-Za-z0-9_])MEDIA:(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^\s"\'<>`]+))')
 
 
 def _split(content: str) -> tuple[str, str, str, bool]:
@@ -85,7 +103,10 @@ async def push(content: str) -> tuple[bool, str]:
     """Sends cron/send_message ``content`` to every phone: ``(True, ids)`` or ``(False, error)``."""
     title, body, job_id, cron = _split(content)
     return await send_data({
-        "kind": "cron" if cron else "message", "title": title, "body": body or "Finished", "job_id": job_id,
+        "kind": "cron" if cron else "message",
+        "title": title,
+        "body": _strip_media_tags(body) or "Finished",
+        "job_id": job_id,
     })
 
 
@@ -177,7 +198,9 @@ def _fire(data: dict[str, str]) -> None:
 
     def run() -> None:
         ok, detail = scope.run(lambda: asyncio.run(send_data(data)))
-        if not ok:
+        if ok:
+            logger.info("[talaria] pushed %s %s", data.get("kind", ""), detail)
+        else:
             logger.warning("[talaria] push failed: %s", detail)
 
     threading.Thread(target=run, name="talaria-push", daemon=True).start()
@@ -188,16 +211,78 @@ def _first_line(text: Any, limit: int = 80) -> str:
     return line if len(line) <= limit else line[:limit].rstrip() + "…"
 
 
+def _launch_label() -> Optional[str]:
+    """The calling session's launch label when Hermes can name it (1.0), else None.
+
+    Older Hermes has no ``ctx.session_source``; a failed read is also just "unavailable", so the
+    platform fallback still works and a hook never raises over a label.
+    """
+    try:
+        source = getattr(_CTX, "session_source", None)
+        if not callable(source):
+            return None
+        label = source()
+    except Exception:
+        logger.debug("[talaria] could not read the calling session's launch label", exc_info=True)
+        return None
+    return label.strip().lower() if isinstance(label, str) and label.strip() else None
+
+
+def _notification_source(platform: Any) -> str:
+    """What TALARIA_PUSH_PLATFORMS matches: the launch label if known, else the hook's platform."""
+    return (_launch_label() or str(platform or "").strip().lower())
+
+
+def _strip_media_tags(text: str) -> str:
+    """Replaces ``MEDIA:/path/to/file`` with just the filename in push notification previews."""
+    def _name(m: re.Match) -> str:
+        raw = m.group(1) or m.group(2)
+        trail = ""
+        if raw is None:
+            raw = m.group(3) or ""
+            while raw and (
+                raw[-1] in ".,;:!?"
+                or (raw[-1] == ")" and raw.count(")") > raw.count("("))
+                or (raw[-1] == "]" and raw.count("]") > raw.count("["))
+                or (raw[-1] == "}" and raw.count("}") > raw.count("{"))
+            ):
+                trail = raw[-1] + trail
+                raw = raw[:-1]
+        name = os.path.basename(raw.rstrip("/\\")) or raw
+        return name + trail
+
+    return _MEDIA_TAG_RE.sub(_name, text or "")
+
+
+def _is_talaria_session(platform: Any) -> bool:
+    allowed = {
+        p.strip().lower()
+        for p in (_get_scoped_secret("TALARIA_PUSH_PLATFORMS", "") or DEFAULT_PUSH_PLATFORMS).split(",")
+        if p.strip()
+    }
+    return _notification_source(platform) in allowed
+
+
+def _on_pre_llm_call(platform=None, **_):
+    """``pre_llm_call``: tells Hermes how to emit downloadable files in Talaria chats."""
+    if not _is_talaria_session(platform):
+        return None
+    return {"context": FILE_SEND_HINT}
+
+
 def _on_turn(session_id=None, user_message=None, assistant_response=None, platform=None, **_):
     """``post_llm_call``: a turn in one of Talaria's chats finished; push its reply."""
-    allowed = {p.strip().lower() for p in
-               (_get_scoped_secret("TALARIA_PUSH_PLATFORMS", "") or DEFAULT_PUSH_PLATFORMS).split(",") if p.strip()}
-    if str(platform or "").lower() not in allowed or not session_id:
+    if not session_id or not _is_talaria_session(platform):
         return
     reply = assistant_response if isinstance(assistant_response, str) else str(assistant_response or "")
     if not reply.strip():
         return
-    _fire({"kind": "reply", "session": session_id, "title": _first_line(user_message) or "Hermes", "body": reply})
+    _fire({
+        "kind": "reply",
+        "session": session_id,
+        "title": _first_line(user_message) or "Hermes",
+        "body": _strip_media_tags(reply),
+    })
 
 
 def _on_prompt(session_id=None, kind=None, prompt_id=None, params=None, **_):
@@ -215,6 +300,9 @@ def _on_prompt(session_id=None, kind=None, prompt_id=None, params=None, **_):
 
 
 def register(ctx) -> None:
+    global _CTX
+    _CTX = ctx
+    ctx.register_hook("pre_llm_call", _on_pre_llm_call)
     ctx.register_hook("post_llm_call", _on_turn)
     ctx.register_hook("on_session_prompt", _on_prompt)
     ctx.register_platform(

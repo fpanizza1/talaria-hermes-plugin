@@ -1,9 +1,9 @@
 {
   "name": "talaria",
   "label": "Talaria",
-  "description": "Registers Talaria phones for push notifications (no tab).",
+  "description": "Push notification registration and file downloads for Talaria (no tab).",
   "icon": "MessageSquare",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "tab": { "path": "/talaria", "hidden": true },
   "entry": "dist/index.js",
   "api": "plugin_api.py"

@@ -1,12 +1,13 @@
 name: talaria
 label: Talaria
 kind: platform
-version: 0.3.0
+version: 0.4.0
 description: >
-  Push notifications to the Talaria app (a native Hermes client), even when the app is
-  closed: cron jobs with `deliver: talaria` (and send_message), finished replies in Talaria's
-  chats, and approvals or questions waiting. The app registers itself; pushes are end-to-end
-  encrypted for each phone and pass through the Talaria relay to Firebase Cloud Messaging.
+  Push notifications and file downloads for the Talaria app (a native Hermes client): cron jobs
+  with `deliver: talaria` (and send_message), finished replies in Talaria's chats, approvals or
+  questions waiting, and inline file downloads via `MEDIA:<path>`. The app registers itself; pushes
+  are end-to-end encrypted for each phone and pass through the Talaria relay to Firebase Cloud
+  Messaging.
 author: Talaria
 optional_env:
   - name: TALARIA_RELAY_URL
@@ -14,6 +15,14 @@ optional_env:
     prompt: "Relay URL (or empty)"
     password: false
   - name: TALARIA_PUSH_PLATFORMS
-    description: "Sessions whose finished replies push (comma-separated platforms; default: tui)"
+    description: "Sessions whose finished replies push and receive file-send hints, by launch label (comma-separated; default: tui — the label Talaria gives its chats; Hermes 1.0 reports their turns as platform local)"
     prompt: "Reply push platforms (or empty)"
+    password: false
+  - name: TALARIA_FILE_ROOTS
+    description: "Optional comma-separated directories that Talaria's /file download endpoint is restricted to (empty allows any non-secret regular file)"
+    prompt: "Allowed download roots (or empty)"
+    password: false
+  - name: TALARIA_FILE_MAX_MB
+    description: "Maximum file size in MB for Talaria file downloads (default: 256, 0 for unlimited)"
+    prompt: "Max download size in MB (or empty)"
     password: false

@@ -1,8 +1,9 @@
 # Talaria plugin for Hermes
 
-The server side of Talaria's push notifications: a Hermes Agent
+The server side of Talaria's push notifications and inline file downloads: a Hermes Agent
 plugin that notifies the Talaria Android app when a reply finishes, when Hermes needs an approval or
-an answer, and when a scheduled task with `deliver: talaria` runs, even while the app is closed.
+an answer, and when a scheduled task with `deliver: talaria` runs, even while the app is closed — and
+lets Hermes share downloadable files inline via `MEDIA:<path>`.
 
 ## Install
 
@@ -25,10 +26,16 @@ no tokens. (Talaria's Settings › Notifications has a button that asks Hermes t
   and Google see ciphertext; the app drops anything that doesn't open with its key.
 - `GET /api/plugins/talaria/devices` lists the registered phones; `POST /api/plugins/talaria/unregister`
   `{device}` removes one.
+- `GET /api/plugins/talaria/file?path=...` streams an allowed regular file as an attachment for
+  inline `MEDIA:<path>` chips in Talaria (behind Hermes' own auth, blocking secret paths like
+  `~/.ssh` and `.env`). A `pre_llm_call` hook tells Hermes how to emit `MEDIA:<path>` in Talaria
+  sessions.
 
 ## Optional settings (`~/.hermes/.env`)
 
 | Variable | Meaning |
 | --- | --- |
 | `TALARIA_RELAY_URL` | A push relay of your own instead of the public Talaria relay |
-| `TALARIA_PUSH_PLATFORMS` | Sessions whose finished replies push (comma-separated; default `tui`) |
+| `TALARIA_PUSH_PLATFORMS` | Sessions whose finished replies push and receive file-send hints (comma-separated; default `tui`) |
+| `TALARIA_FILE_ROOTS` | Optional comma-separated directories that `/file` downloads are restricted to |
+| `TALARIA_FILE_MAX_MB` | Maximum file size in MB for `/file` downloads (default `256`, `0` for unlimited) |
