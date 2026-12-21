@@ -67,7 +67,9 @@ FILE_SEND_HINT = (
     "MEDIA:/absolute/path/to/file inline (or quote paths with spaces: "
     'MEDIA:"/absolute/path/with spaces.pdf"). '
     "Talaria replaces MEDIA:<path> with a clickable file icon and filename that downloads straight to "
-    "the client. Use normal plain text or backticks when only mentioning paths in prose."
+    "the client. Use normal plain text or backticks when only mentioning paths in prose. "
+    "If a turn starts from a background process, subagent, or other system notice and nothing needs "
+    "the user's attention, reply with only [SILENT]."
 )
 _MEDIA_TAG_RE = re.compile(r'(?<![A-Za-z0-9_])MEDIA:(?:"([^"\r\n]+)"|\'([^\'\r\n]+)\'|([^\s"\'<>`]+))')
 
@@ -263,6 +265,83 @@ def _is_talaria_session(platform: Any) -> bool:
     return _notification_source(platform) in allowed
 
 
+# Hermes' bare silence markers: a turn that ends in one is intentionally unanswered and must
+# never become a push notification.
+_SILENCE_MARKERS = frozenset({
+    "[SILENT]", "SILENT", "NO_REPLY", "NO REPLY",
+    "[静默]", "静默", "[沉默]", "沉默", "[审核]", "审核",
+})
+# User-row display kinds Hermes types as machinery (not a person's message).
+_MACHINERY_KINDS = frozenset({"process_complete", "async_delegation_complete", "internal_notification"})
+# The internal notice texts Hermes injects as the "user" turn for such machinery turns.
+_NOTICE_PREFIXES = (
+    "[important:", "[background process", "[background task", "[async delegation",
+    "[delegation", "[subagent", "[scheduled cron", "[scheduled job", "[scheduled task",
+    "[cron job", "[cron:", "[cron]", "[system:", "[system]", "[system note",
+    "[system message", "[system notice", "[system notification", "[runtime note",
+    "[notification:", "[notification]", "[notice:", "[notice]", "[context compaction",
+    "[context summary]", "[prior context", "[planning state preserved",
+    "[your active task list", "[worktree isolation]", "[current run time:",
+    "<background-process", "<background_process", "<background-task", "<background_task",
+    "<task-notification", "<task_notification", "<cron-job", "<cron_job",
+    "<scheduled-job", "<scheduled_job", "<system-reminder", "<system_reminder",
+    "<system-message", "<system_message", "<system-notification", "<system_notification",
+    "<system>",
+)
+_NO_ACTION_RE = re.compile(
+    r"\bno action (?:is )?(?:needed|required|necessary)\b"
+    r"|\bnothing (?:else )?(?:to do|needs? (?:your )?attention|required)\b"
+    r"|\bno (?:further action|response needed|reply needed)\b"
+    r"|\bnot a notification event\b",
+    re.IGNORECASE,
+)
+
+
+def _message_text(message: Any) -> str:
+    if isinstance(message, str):
+        return message
+    if isinstance(message, list):
+        parts = []
+        for part in message:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                parts.append(part["text"])
+        return "\n".join(parts)
+    return str(message or "")
+
+
+def _is_silence_marker(text: Any) -> bool:
+    """True when the reply is exactly a Hermes silence marker (NO_REPLY / [SILENT] …)."""
+    candidate = "".join(ch for ch in str(text or "") if ch.isprintable() or ch == " ").strip().upper()
+    candidate = " ".join(candidate.split())
+    candidate = re.sub(r"\[\s+", "[", re.sub(r"\s+\]", "]", candidate))
+    return candidate in _SILENCE_MARKERS
+
+
+def _strip_trailing_silence_marker(text: str) -> str:
+    lines = text.rstrip().splitlines()
+    if len(lines) > 1 and _is_silence_marker(lines[-1]):
+        return "\n".join(lines[:-1]).rstrip()
+    return text
+
+
+def _is_machinery_turn(conversation_history: Any, user_message: Any) -> bool:
+    """Whether this turn came from a Hermes-injected notice, not a person."""
+    if isinstance(conversation_history, list):
+        for message in reversed(conversation_history):
+            if isinstance(message, dict) and message.get("role") == "user":
+                kind = message.get("display_kind")
+                if kind in _MACHINERY_KINDS:
+                    return True
+                if kind:
+                    return False
+                user_message = message.get("content", user_message)
+                break
+    low = _message_text(user_message).lstrip().lower()
+    return low.startswith(_NOTICE_PREFIXES)
+
+
 def _on_pre_llm_call(platform=None, **_):
     """``pre_llm_call``: tells Hermes how to emit downloadable files in Talaria chats."""
     if not _is_talaria_session(platform):
@@ -270,12 +349,20 @@ def _on_pre_llm_call(platform=None, **_):
     return {"context": FILE_SEND_HINT}
 
 
-def _on_turn(session_id=None, user_message=None, assistant_response=None, platform=None, **_):
+def _on_turn(session_id=None, user_message=None, assistant_response=None, platform=None,
+             conversation_history=None, **_):
     """``post_llm_call``: a turn in one of Talaria's chats finished; push its reply."""
     if not session_id or not _is_talaria_session(platform):
         return
     reply = assistant_response if isinstance(assistant_response, str) else str(assistant_response or "")
+    if not reply.strip() or _is_silence_marker(reply):
+        return
+    reply = _strip_trailing_silence_marker(reply)
     if not reply.strip():
+        return
+    # A machinery turn (background process / subagent completion notice) with no action for the
+    # user stays in the chat only: no push for an acknowledgement such as "No action needed".
+    if _is_machinery_turn(conversation_history, user_message) and _NO_ACTION_RE.search(reply):
         return
     _fire({
         "kind": "reply",
